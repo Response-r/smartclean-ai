@@ -45,6 +45,7 @@ const cleanedFlags = ref([])
 const cleanTotal = ref(0)
 const metrics = ref(null)
 const insights = ref([])
+const insightMeta = ref(null)
 
 const logs = ref([])
 const loadLogs = ref([])
@@ -72,7 +73,7 @@ const datasetShortId = computed(() =>
 )
 const sourceLabel = computed(() => {
   if (!hasData.value) return '尚未载入数据'
-  return datasetSource.value === 'mock' ? '演示数据' : '本地文件'
+  return datasetSource.value === 'mock' ? '示例数据' : '本地文件'
 })
 
 function showToast(text, type = 'success') {
@@ -119,6 +120,7 @@ function applyPreview(payload, label) {
   cleanTotal.value = 0
   metrics.value = null
   insights.value = []
+  insightMeta.value = null
 
   loadLogs.value = payload.logs || []
   logs.value = [...loadLogs.value]
@@ -129,12 +131,12 @@ async function loadMock() {
   busy.load = true
   try {
     const payload = await generateMockData()
-    applyPreview(payload, '游戏运营演示脏数据')
+    applyPreview(payload, '内置运营日志示例数据')
     backendStatus.value = 'online'
-    showToast(`已载入 ${payload.raw.total} 条演示脏数据，点击「一键执行 AI 清洗」开始诊断`)
+    showToast(`已载入 ${payload.raw.total} 条示例数据，点击「一键执行 AI 清洗」开始诊断`)
   } catch (error) {
     handleNetworkError(error)
-    showError('加载演示数据失败', error.message)
+    showError('加载示例数据失败', error.message)
   } finally {
     busy.load = false
   }
@@ -148,7 +150,7 @@ async function handleFile(file) {
     return
   }
   if (file.size > 10 * 1024 * 1024) {
-    showError('文件超过 10MB', '请拆分文件后再上传，或使用演示数据体验完整流程。')
+    showError('文件超过 10MB', '请拆分文件后再上传，或使用内置示例数据体验完整流程。')
     return
   }
   if (busy.upload || busy.load || busy.clean || busy.mapping) return
@@ -213,7 +215,7 @@ async function confirmMapping(mapping) {
 async function runClean() {
   if (busy.clean || busy.load || busy.upload || busy.mapping) return
   if (!hasData.value) {
-    showError('还没有可清洗的数据', '请先点击「加载游戏运营脏数据」，或上传本地 CSV / Excel 文件。')
+    showError('还没有可清洗的数据', '请先点击「加载示例数据」，或上传本地 CSV / Excel 文件。')
     return
   }
 
@@ -225,6 +227,7 @@ async function runClean() {
     cleanTotal.value = result.total || 0
     metrics.value = result.metrics
     insights.value = result.insights || []
+    insightMeta.value = result.insight_meta || null
     logs.value = [
       ...loadLogs.value,
       {
@@ -502,7 +505,7 @@ onBeforeUnmount(() => {
         :loading="busy.load || busy.upload || busy.clean"
       />
 
-      <InsightPanel :insights="insights" :loading="busy.clean" />
+      <InsightPanel :insights="insights" :insight-meta="insightMeta" :loading="busy.clean" />
 
       <div class="grid grid-cols-1 gap-5 xl:grid-cols-2">
         <DataTable
@@ -514,7 +517,7 @@ onBeforeUnmount(() => {
           :flags="rawFlags"
           :loading="busy.load || busy.upload"
           empty-title="尚未载入原始数据"
-          empty-hint="点击顶部「加载游戏运营脏数据」，或直接把 CSV / Excel 文件拖拽到页面"
+          empty-hint="点击顶部「加载示例数据」，或直接把 CSV / Excel 文件拖拽到页面"
         />
         <DataTable
           variant="clean"
@@ -538,7 +541,7 @@ onBeforeUnmount(() => {
         </p>
         <p class="inline-flex items-center gap-1.5">
           <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
-          内置规则引擎 · 数据不出本机
+          AI 洞察 · 规则引擎兜底 · 数据不出本机
         </p>
       </footer>
     </main>

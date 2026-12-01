@@ -89,9 +89,11 @@ def to_number(value: Any) -> Optional[float]:
             # 会计格式负数：(12.5) → -12.5
             if text.startswith("(") and text.endswith(")"):
                 text = f"-{text[1:-1]}"
-            return float(text)
-        return float(value)
-    except (TypeError, ValueError):
+            number = float(text)
+        else:
+            number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -117,26 +119,34 @@ def numeric_issue_reason(column: str, value: float) -> Optional[str]:
 
 
 def safe_parse_dates(series: pd.Series) -> pd.Series:
-    """兼容斜杠 / ISO / 日/月/年 等混合格式的日期解析。"""
+    """兼容斜杠 / ISO / 日/月/年 / 混合时区等日期解析，统一输出无时区 UTC。"""
 
     text = series.map(lambda value: None if is_missing(value) else str(value).strip())
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
-            return pd.to_datetime(text, errors="coerce", dayfirst=True, format="mixed")
-        except (TypeError, ValueError):
-            return pd.to_datetime(text, errors="coerce", dayfirst=True)
+            parsed = pd.to_datetime(text, errors="coerce", dayfirst=True, format="mixed", utc=True)
+        except (TypeError, ValueError, OverflowError):
+            parsed = pd.to_datetime(text, errors="coerce", dayfirst=True, utc=True)
+    return parsed.dt.tz_convert(None)
 
 
-def reasonable_median(series: pd.Series, column: str) -> float:
-    """只用「合理值」计算中位数，避免异常值污染填充基准。"""
+def reasonable_numeric_values(series: pd.Series, column: str) -> list[float]:
+    """提取业务合理区间内的有效数值，供中位数与兜底提示共用。"""
 
-    values = []
+    values: list[float] = []
     for raw in series.dropna().tolist():
         number = to_number(raw)
         if number is None or numeric_issue_reason(column, number):
             continue
         values.append(number)
+    return values
+
+
+def reasonable_median(series: pd.Series, column: str) -> float:
+    """只用「合理值」计算中位数，避免异常值污染填充基准。"""
+
+    values = reasonable_numeric_values(series, column)
     return float(statistics.median(values)) if values else 0.0
 
 
@@ -160,7 +170,7 @@ def json_safe(value: Any) -> Any:
         return int(value)
     if isinstance(value, np.floating):
         number = float(value)
-        return None if math.isnan(number) else number
+        return number if math.isfinite(number) else None
     if isinstance(value, np.bool_):
         return bool(value)
     if isinstance(value, bool):
@@ -168,7 +178,7 @@ def json_safe(value: Any) -> Any:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return None if math.isnan(value) else value
+        return value if math.isfinite(value) else None
     return value if isinstance(value, str) else str(value)
 
 
@@ -190,7 +200,16 @@ def profile_raw(dataframe: pd.DataFrame) -> dict:
     if dataframe.empty:
         return {"flags": flags, "duplicate_rows": duplicate_rows}
 
-    duplicate_mask = dataframe.duplicated(keep="first")
+    missing_columns = [column for column in REQUIRED_COLUMNS if column not in dataframe.columns]
+    if missing_columns:
+        labels = "、".join(COLUMN_LABELS[column] for column in missing_columns)
+        raise ValueError(f"数据缺少标准字段：{labels}")
+
+    try:
+        duplicate_mask = dataframe.duplicated(keep="first")
+    except TypeError:
+        # 极端不可哈希单元格不应中断整个体检流程
+        duplicate_mask = pd.Series(False, index=dataframe.index)
     for position in dataframe.index[duplicate_mask]:
         duplicate_rows.append(int(position))
         flags.append(
@@ -310,6 +329,61 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
             }
         )
 
+    if raw_dataframe is None:
+        raw_dataframe = pd.DataFrame(columns=REQUIRED_COLUMNS)
+    if not isinstance(raw_dataframe, pd.DataFrame):
+        raise ValueError("输入数据必须是 pandas DataFrame")
+
+    if raw_dataframe.empty:
+        duration_ms = round((time.perf_counter() - run_started) * 1000, 1)
+        empty_warning = "输入数据为空，未执行清洗"
+        empty_logs = [
+            {"step": "空数据", "message": empty_warning, "ms": duration_ms, "level": "warn"},
+            {
+                "step": "完成",
+                "message": "清洗完成：0 → 0 条，健康度 100.0 → 100.0，共处理 0 处问题",
+                "ms": 0,
+                "level": "warn",
+            },
+        ]
+        empty_metrics = {
+            "raw_total": 0,
+            "clean_total": 0,
+            "duplicate_removed": 0,
+            "missing_filled": 0,
+            "anomalies_fixed": 0,
+            "format_normalized": 0,
+            "repaired_count": 0,
+            "raw_issue_cells": 0,
+            "remaining_issue_cells": 0,
+            "raw_health": 100.0,
+            "clean_health": 100.0,
+            "health_delta": 0.0,
+            "duration_ms": duration_ms,
+        }
+        empty_summary = {
+            "duration_ms": duration_ms,
+            "step_count": len(empty_logs),
+            **{key: empty_metrics[key] for key in empty_metrics if key != "duration_ms"},
+            "warnings": [empty_warning],
+        }
+        empty_payload = {
+            "rows": [],
+            "flags": [],
+            "total": 0,
+            "columns": REQUIRED_COLUMNS,
+            "metrics": empty_metrics,
+            "logs": empty_logs,
+            "duration_ms": duration_ms,
+            "summary": empty_summary,
+        }
+        return pd.DataFrame(columns=REQUIRED_COLUMNS), empty_payload
+
+    missing_columns = [column for column in REQUIRED_COLUMNS if column not in raw_dataframe.columns]
+    if missing_columns:
+        labels = "、".join(f"{COLUMN_LABELS[column]}（{column}）" for column in missing_columns)
+        raise ValueError(f"数据缺少标准字段：{labels}")
+
     profile = profile_raw(raw_dataframe)
     raw_total = int(len(raw_dataframe))
     total_cells = raw_total * len(REQUIRED_COLUMNS)
@@ -321,6 +395,7 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
     dataframe = raw_dataframe.reset_index(drop=True).copy()
     repairs: dict[tuple[int, str], dict] = {}
+    cleanup_warnings: list[str] = []
 
     def mark(position: int, field: str, hint: str, category: str) -> None:
         key = (int(position), field)
@@ -332,6 +407,15 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
                 "category": category,
                 "hint": hint,
             }
+
+    def numeric_fallback(column: str, median: float) -> float:
+        if column in ("level_reached", "session_duration"):
+            return max(1, int(round(median)))
+        return round(median, 2)
+
+    def add_warning(message: str) -> None:
+        if message not in cleanup_warnings:
+            cleanup_warnings.append(message)
 
     # 步骤 1：文本字段标准化
     started = time.perf_counter()
@@ -386,7 +470,19 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     # 步骤 3：越界异常值修正
     started = time.perf_counter()
     anomaly_fixes = 0
-    medians = {column: reasonable_median(dataframe[column], column) for column in NUMERIC_COLUMNS}
+    reasonable_values = {
+        column: reasonable_numeric_values(dataframe[column], column) for column in NUMERIC_COLUMNS
+    }
+    medians = {
+        column: float(statistics.median(values)) if values else 0.0
+        for column, values in reasonable_values.items()
+    }
+    for column, values in reasonable_values.items():
+        if not values:
+            fallback = numeric_fallback(column, medians[column])
+            add_warning(
+                f"数值列「{COLUMN_LABELS[column]}」无有效值，缺失/异常将使用 {fallback} 兜底"
+            )
     for column in NUMERIC_COLUMNS:
         median = medians[column]
         for position in dataframe.index:
@@ -394,18 +490,28 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
             if pd.isna(value):
                 continue
             number = float(value)
-            reason = numeric_issue_reason(column, number)
-            if not reason:
-                continue
-            if column == "iap_amount" and number < 0:
-                replacement = round(abs(number), 2)
-                hint = f"负数金额已取绝对值修正为 {replacement:.2f}（疑似退款符号错误）"
+            if not math.isfinite(number):
+                replacement = numeric_fallback(column, median)
+                hint = "非有限数值已按兜底值替换"
+                add_warning(f"数值列「{COLUMN_LABELS[column]}」存在非有限数值，已按兜底值替换")
             else:
-                if column in ("level_reached", "session_duration"):
-                    replacement = max(1, int(round(median)))
+                reason = numeric_issue_reason(column, number)
+                if not reason:
+                    continue
+                if column == "iap_amount" and number < 0:
+                    candidate = abs(number)
+                    if candidate <= IAP_MAX:
+                        replacement = round(candidate, 2)
+                        hint = f"负数金额已取绝对值修正为 {replacement:.2f}（疑似退款符号错误）"
+                    else:
+                        replacement = numeric_fallback(column, median)
+                        hint = (
+                            f"{reason}，取绝对值后仍超出合理区间，"
+                            f"已按中位数修正为 {replacement}"
+                        )
                 else:
-                    replacement = round(median, 2)
-                hint = f"{reason}，已按合理中位数修正为 {replacement}"
+                    replacement = numeric_fallback(column, median)
+                    hint = f"{reason}，已按合理中位数修正为 {replacement}"
             dataframe.at[position, column] = replacement
             mark(position, column, hint, "anomaly")
             anomaly_fixes += 1
@@ -421,10 +527,7 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     missing_filled_raw = 0
     for column in NUMERIC_COLUMNS:
         median = medians[column]
-        if column in ("level_reached", "session_duration"):
-            fill_value = max(1, int(round(median)))
-        else:
-            fill_value = round(median, 2)
+        fill_value = numeric_fallback(column, median)
         for position in dataframe.index:
             if pd.isna(dataframe.at[position, column]):
                 dataframe.at[position, column] = fill_value
@@ -442,6 +545,19 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
                 dataframe.at[position, column] = replacement
                 mark(position, column, hint, "missing")
                 missing_filled_raw += 1
+
+    # 数值最终收口：确保进入 astype(int) 前不存在 NaN / inf
+    for column in NUMERIC_COLUMNS:
+        numeric_series = pd.to_numeric(dataframe[column], errors="coerce")
+        invalid_mask = ~np.isfinite(numeric_series)
+        if invalid_mask.any():
+            fallback = numeric_fallback(column, medians[column])
+            dataframe.loc[invalid_mask, column] = fallback
+            for position in dataframe.index[invalid_mask]:
+                mark(position, column, "非有限数值已按兜底值替换", "anomaly")
+            add_warning(f"数值列「{COLUMN_LABELS[column]}」存在非有限数值，已按兜底值替换")
+        dataframe[column] = pd.to_numeric(dataframe[column], errors="coerce")
+
     dataframe["level_reached"] = dataframe["level_reached"].round(0).astype(int)
     dataframe["session_duration"] = dataframe["session_duration"].round(0).astype(int)
     dataframe["iap_amount"] = dataframe["iap_amount"].round(2)
@@ -458,9 +574,14 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     valid_dates = parsed_dates.dropna()
     if len(valid_dates):
         mode_values = valid_dates.dt.floor("min").mode()
-        fallback_date = pd.Timestamp(mode_values.iloc[0]) if len(mode_values) else FALLBACK_DATE
+        if len(mode_values):
+            fallback_date = pd.Timestamp(mode_values.iloc[0])
+        else:
+            fallback_date = FALLBACK_DATE
+            add_warning("登录时间列众数日期计算失败，已使用 2024-01-01 00:00 兜底")
     else:
         fallback_date = FALLBACK_DATE
+        add_warning("登录时间列无有效日期，已使用 2024-01-01 00:00 兜底")
     fallback_text = fallback_date.strftime(DATE_OUTPUT_FORMAT)
     date_fixes = 0
     for position in dataframe.index:
@@ -534,6 +655,8 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         started,
         "success" if post_issue_cells == 0 else "warn",
     )
+    if post_issue_cells:
+        add_warning(f"清洗后仍有 {post_issue_cells} 个问题单元格，请人工复核")
 
     duration_ms = round((time.perf_counter() - run_started) * 1000, 1)
     metrics = {
@@ -551,17 +674,29 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "health_delta": round(clean_health - raw_health, 1),
         "duration_ms": duration_ms,
     }
+
+    for warning in cleanup_warnings:
+        logs.append({"step": "兜底提示", "message": warning, "ms": 0, "level": "warn"})
+
     logs.append(
         {
             "step": "完成",
             "message": (
                 f"清洗完成：{raw_total} → {len(dataframe)} 条，健康度 "
                 f"{raw_health} → {clean_health}，共处理 {repaired_count} 处问题"
+                + (f"，{len(cleanup_warnings)} 条兜底提示" if cleanup_warnings else "")
             ),
             "ms": duration_ms,
-            "level": "success",
+            "level": "warn" if cleanup_warnings else "success",
         }
     )
+
+    summary = {
+        "duration_ms": duration_ms,
+        "step_count": len(logs),
+        **{key: metrics[key] for key in metrics if key != "duration_ms"},
+        "warnings": cleanup_warnings,
+    }
 
     payload = {
         "rows": dataframe_to_rows(dataframe),
@@ -571,5 +706,6 @@ def clean_dataframe(raw_dataframe: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "metrics": metrics,
         "logs": logs,
         "duration_ms": duration_ms,
+        "summary": summary,
     }
     return dataframe, payload

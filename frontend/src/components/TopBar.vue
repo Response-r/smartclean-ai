@@ -73,10 +73,10 @@ function onFileChange(event) {
               <span class="bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">AI</span>
             </h1>
             <span class="badge-soft bg-indigo-50 text-indigo-600 ring-1 ring-inset ring-indigo-100">
-              INTERVIEW DEMO
+              DATA WORKBENCH
             </span>
           </div>
-          <p class="mt-0.5 truncate text-xs text-slate-500">智能游戏数据清洗与分析看板 · 海外休闲游戏运营</p>
+          <p class="mt-0.5 truncate text-xs text-slate-500">多源业务数据清洗与智能洞察工作台 · 内置运营日志示例</p>
         </div>
       </div>
 
@@ -106,13 +106,13 @@ function onFileChange(event) {
           type="button"
           class="btn-secondary"
           :disabled="loading.load || loading.clean || loading.upload || loading.mapping"
-          title="生成 20 条海外休闲游戏运营脏数据"
+          title="生成 20 条结构化运营日志演示数据（含缺失 / 重复 / 异常值）"
           @click="emit('load-mock')"
         >
           <Loader2 v-if="loading.load" class="h-4 w-4 animate-spin" />
           <DatabaseZap v-else class="h-4 w-4" />
-          <span class="hidden sm:inline">加载游戏运营脏数据</span>
-          <span class="sm:hidden">演示数据</span>
+          <span class="hidden sm:inline">加载示例数据</span>
+          <span class="sm:hidden">示例数据</span>
         </button>
 
         <button

@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "SmartClean AI - 智能游戏数据清洗与分析看板",
+  "description": "SmartClean AI - 多源业务数据清洗与智能洞察工作台",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

@@ -1,4 +1,5 @@
 <script setup>
+import { computed } from 'vue'
 import {
   AlertTriangle,
   BrainCircuit,
@@ -8,9 +9,40 @@ import {
   TrendingUp,
 } from 'lucide-vue-next'
 
-defineProps({
+const props = defineProps({
   insights: { type: Array, default: () => [] },
   loading: { type: Boolean, default: false },
+  insightMeta: { type: Object, default: null },
+})
+
+const FALLBACK_REASON_TEXT = {
+  llm_not_configured: '内置规则引擎 · 本地推理 · 未配置 LLM，断网可用',
+  llm_disabled: '内置规则引擎 · 本地推理 · LLM 已关闭',
+}
+
+const sourceMeta = computed(() => {
+  const meta = props.insightMeta
+
+  if (meta?.source === 'llm') {
+    const model = meta.model || 'LLM'
+    const promptChars = Number(meta.prompt_chars) || 0
+    return {
+      badge: 'LLM INSIGHT',
+      chip: 'bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100',
+      icon: Sparkles,
+      subtitle: `LLM 洞察 · 模型 ${model} · 摘要 ${promptChars} 字符`,
+    }
+  }
+
+  const reason = meta?.reason
+  return {
+    badge: 'RULE ENGINE',
+    chip: 'bg-violet-50 text-violet-600 ring-1 ring-inset ring-violet-100',
+    icon: BrainCircuit,
+    subtitle: reason
+      ? FALLBACK_REASON_TEXT[reason] || `内置规则引擎 · LLM 调用失败已自动降级（${reason}）`
+      : '内置规则引擎 · 本地推理 · 无需外部 API Key，断网可用',
+  }
 })
 
 const LEVEL_META = {
@@ -59,12 +91,12 @@ function levelMeta(level) {
         <div>
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-sm font-bold tracking-tight text-slate-900">AI 业务诊断洞察</h2>
-            <span class="badge-soft bg-violet-50 text-violet-600 ring-1 ring-inset ring-violet-100">
-              <BrainCircuit class="h-3 w-3" />
-              RULE ENGINE
+            <span class="badge-soft" :class="sourceMeta.chip">
+              <component :is="sourceMeta.icon" class="h-3 w-3" />
+              {{ sourceMeta.badge }}
             </span>
           </div>
-          <p class="mt-0.5 text-[11px] text-slate-500">内置规则引擎 · 本地推理 · 无需外部 API Key，断网可用</p>
+          <p class="mt-0.5 text-[11px] text-slate-500">{{ sourceMeta.subtitle }}</p>
         </div>
       </div>
       <span class="badge-soft bg-slate-100 text-slate-500">
@@ -136,7 +168,7 @@ function levelMeta(level) {
         </div>
         <p class="mt-3 text-sm font-semibold text-slate-700">AI 洞察等待生成</p>
         <p class="mt-1 max-w-md text-xs leading-5 text-slate-400">
-          加载数据后点击顶部「一键执行 AI 清洗」，系统会基于清洗结果输出 3 条市场、付费与数据质量诊断建议。
+          加载数据后点击顶部「一键执行 AI 清洗」，系统会基于清洗结果输出 3 条数据质量、市场与付费维度的诊断建议。
         </p>
       </div>
     </div>

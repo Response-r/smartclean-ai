@@ -6,14 +6,16 @@
 - POST /api/upload                  上传 CSV / XLSX 并按别名自动导入（兼容旧接口）
 - POST /api/inspect-upload          上传预检：返回源列、样例与自动映射建议
 - POST /api/confirm-upload          按人工确认的字段映射导入数据
-- POST /api/clean-data              执行 Pandas 清洗 + 规则引擎洞察
+- POST /api/clean-data              执行 Pandas 清洗 + 规则引擎洞察（可选 LLM，失败自动降级）
 - GET  /api/export/{dataset_id}     导出清洗后 CSV
 """
 
 from __future__ import annotations
 
 import io
+import csv
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -24,10 +26,13 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .cleaner import (
     COLUMN_LABELS,
@@ -38,7 +43,7 @@ from .cleaner import (
     json_safe,
     profile_raw,
 )
-from .insights import build_insights
+from .insights import generate_insights
 from .mock_data import generate_mock_dataframe
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -47,6 +52,8 @@ PENDING_UPLOAD_LIMIT = 12
 PENDING_UPLOAD_TTL_SECONDS = 30 * 60
 DEFAULT_MAPPING_VALUE = "__default__"
 SAMPLE_PREVIEW_ROWS = 5
+
+logger = logging.getLogger("smartclean.api")
 
 # 允许中文表头 / 常见运营后台字段名，降低真实文件接入成本
 COLUMN_ALIASES = {
@@ -94,6 +101,23 @@ COLUMN_ALIAS_HINTS = {
     "session_duration": "session_duration / session_length / play_time / 在线时长",
     "last_login": "last_login / login_time / last_active / 登录时间",
 }
+
+
+class ApiError(Exception):
+    """统一业务异常：detail 保持字符串以兼容现有前端。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        hint: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.hint = hint
 
 
 class CleanRequest(BaseModel):
@@ -216,6 +240,44 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(ApiError)
+async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+    content = {"detail": exc.message, "code": exc.code}
+    if exc.hint:
+        content["hint"] = exc.hint
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": "请求参数校验失败",
+            "code": "VALIDATION_ERROR",
+            "errors": jsonable_encoder(exc.errors()),
+        },
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    detail = exc.detail if isinstance(exc.detail, str) else "请求处理失败"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": detail, "code": "HTTP_ERROR"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "服务器内部错误，请稍后重试", "code": "INTERNAL_ERROR"},
+    )
+
+
 def _fuzzy_canonical_column(key: str) -> Optional[str]:
     """对未精确命中的表头做关键词兜底映射（如 total_revenue → iap_amount）。"""
 
@@ -313,9 +375,24 @@ def read_tabular_file(filename: str, content: bytes) -> pd.DataFrame:
         buffer = io.StringIO(decoded)
         try:
             dataframe = pd.read_csv(buffer, sep=None, engine="python")
-        except (pd.errors.ParserError, ValueError):
+        except (
+            pd.errors.ParserError,
+            pd.errors.EmptyDataError,
+            UnicodeError,
+            ValueError,
+            csv.Error,
+        ):
             buffer.seek(0)
-            dataframe = pd.read_csv(buffer)
+            try:
+                dataframe = pd.read_csv(buffer)
+            except (
+                pd.errors.ParserError,
+                pd.errors.EmptyDataError,
+                UnicodeError,
+                ValueError,
+                csv.Error,
+            ) as exc:
+                raise ValueError(f"CSV 解析失败，请检查文件格式或分隔符：{exc}") from exc
     elif suffix == ".xlsx":
         try:
             dataframe = pd.read_excel(io.BytesIO(content), engine="openpyxl")
@@ -381,6 +458,9 @@ def apply_column_mapping(
 ) -> tuple[pd.DataFrame, list[str], list[str]]:
     """按用户确认的字段映射重建 7 列标准数据。"""
 
+    if not isinstance(mapping, dict):
+        raise ValueError("字段映射参数格式不正确，请重新选择映射关系")
+
     unassigned = [target for target in REQUIRED_COLUMNS if not mapping.get(target)]
     if unassigned:
         labels = "、".join(f"{COLUMN_LABELS[target]}（{target}）" for target in unassigned)
@@ -407,6 +487,16 @@ def apply_column_mapping(
         mapped_fields.append(target)
 
     return result[REQUIRED_COLUMNS].reset_index(drop=True), mapped_fields, default_fields
+
+
+def _mapping_error_code(message: str) -> str:
+    if "尚未完成映射" in message:
+        return "MAPPING_INCOMPLETE"
+    if "不能重复使用" in message:
+        return "DUPLICATE_SOURCE_COLUMN"
+    if "不存在" in message:
+        return "SOURCE_COLUMN_NOT_FOUND"
+    return "MAPPING_INVALID"
 
 
 def build_inspection_payload(pending_id: str, pending: dict) -> dict:
@@ -460,7 +550,7 @@ def normalize_upload_dataframe(dataframe: pd.DataFrame) -> pd.DataFrame:
         hints = "；".join(f"{COLUMN_LABELS[column]} 可用 {COLUMN_ALIAS_HINTS[column]}" for column in missing)
         raise ValueError(
             f"文件缺少必填字段：{labels}。{hints}。"
-            "请在 Excel / 文本编辑器中重命名表头后重新上传，或参考 sample_data/alias_headers_example.csv。"
+            "请在 Excel / 文本编辑器中重命名表头后重新上传，或参考 sample_data/clean_template.csv（标准表头模板）。"
         )
     return renamed[REQUIRED_COLUMNS].reset_index(drop=True)
 
@@ -476,7 +566,15 @@ def build_preview(dataset_id: str, dataset: dict) -> dict:
     """构造原始数据预览（含单元格级问题标记）。"""
 
     dataframe = dataset["dataframe"]
-    profile = profile_raw(dataframe)
+    try:
+        profile = profile_raw(dataframe)
+    except ValueError as exc:
+        raise ApiError(
+            status_code=422,
+            code="DATA_PROFILE_FAILED",
+            message="数据体检失败，请检查字段内容",
+            hint=str(exc),
+        ) from exc
     total = int(len(dataframe))
     issue_cells = (
         len([flag for flag in profile["flags"] if flag["field"]])
@@ -500,14 +598,34 @@ def build_preview(dataset_id: str, dataset: dict) -> dict:
 
 
 async def _read_uploaded_file(file: UploadFile) -> tuple[str, bytes]:
-    """统一处理上传文件大小、空文件和文件名安全。"""
+    """统一处理上传文件大小、类型、空文件和文件名安全。"""
+
+    filename = Path(file.filename or "upload.csv").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".csv", ".xlsx"}:
+        raise ApiError(
+            status_code=415,
+            code="UNSUPPORTED_FILE_TYPE",
+            message="仅支持 .csv 或 .xlsx 文件，请重新选择",
+        )
+
+    declared_size = getattr(file, "size", None)
+    if declared_size is not None and declared_size > MAX_UPLOAD_BYTES:
+        raise ApiError(
+            status_code=413,
+            code="FILE_TOO_LARGE",
+            message="文件超过 10MB 限制，请拆分后再上传",
+        )
 
     content = await file.read()
-    filename = Path(file.filename or "upload.csv").name
     if not content:
-        raise HTTPException(status_code=400, detail="上传文件为空，请重新选择")
+        raise ApiError(status_code=400, code="EMPTY_FILE", message="上传文件为空，请重新选择")
     if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail="文件超过 10MB 限制，请拆分后再上传")
+        raise ApiError(
+            status_code=413,
+            code="FILE_TOO_LARGE",
+            message="文件超过 10MB 限制，请拆分后再上传",
+        )
     return filename, content
 
 
@@ -535,12 +653,20 @@ def health() -> dict:
 @app.post("/api/generate-mock-data")
 def generate_mock_data() -> dict:
     started = time.perf_counter()
-    dataframe = generate_mock_dataframe(20)
+    try:
+        dataframe = generate_mock_dataframe(20)
+    except Exception as exc:  # pragma: no cover - 防御性兜底
+        logger.exception("Mock data generation failed")
+        raise ApiError(
+            status_code=500,
+            code="MOCK_GENERATION_FAILED",
+            message="演示数据生成失败，请重试",
+        ) from exc
     elapsed = round((time.perf_counter() - started) * 1000, 1)
     logs = [
         {
             "step": "演示数据",
-            "message": f"已生成 {len(dataframe)} 条海外休闲游戏运营日志（含缺失 / 重复 / 异常值）",
+            "message": f"已生成 {len(dataframe)} 条结构化运营日志示例数据（含缺失 / 重复 / 异常值）",
             "ms": elapsed,
             "level": "success",
         }
@@ -548,7 +674,11 @@ def generate_mock_data() -> dict:
     dataset_id = cache.put(dataframe, source="mock", logs=logs)
     dataset = cache.get(dataset_id)
     if dataset is None:  # pragma: no cover - 正常流程不会触发
-        raise HTTPException(status_code=500, detail="演示数据创建失败，请重试")
+        raise ApiError(
+            status_code=500,
+            code="DATASET_CREATE_FAILED",
+            message="演示数据创建失败，请重试",
+        )
     return build_preview(dataset_id, dataset)
 
 
@@ -560,7 +690,11 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict:
     try:
         dataframe = parse_upload(filename, content)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise ApiError(
+            status_code=400,
+            code="FILE_PARSE_ERROR",
+            message=str(exc),
+        ) from exc
 
     elapsed = round((time.perf_counter() - started) * 1000, 1)
     logs = [
@@ -574,7 +708,11 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict:
     dataset_id = cache.put(dataframe, source="upload", filename=filename, logs=logs)
     dataset = cache.get(dataset_id)
     if dataset is None:  # pragma: no cover
-        raise HTTPException(status_code=500, detail="文件数据创建失败，请重试")
+        raise ApiError(
+            status_code=500,
+            code="DATASET_CREATE_FAILED",
+            message="文件数据创建失败，请重试",
+        )
     return build_preview(dataset_id, dataset)
 
 
@@ -587,13 +725,21 @@ async def inspect_upload_dataset(file: UploadFile = File(...)) -> dict:
     try:
         dataframe = read_tabular_file(filename, content)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise ApiError(
+            status_code=400,
+            code="FILE_PARSE_ERROR",
+            message=str(exc),
+        ) from exc
 
     elapsed = round((time.perf_counter() - started) * 1000, 1)
     pending_id = pending_cache.put(dataframe, filename, elapsed)
     pending = pending_cache.get(pending_id)
     if pending is None:  # pragma: no cover
-        raise HTTPException(status_code=500, detail="上传预检失败，请重试")
+        raise ApiError(
+            status_code=500,
+            code="PENDING_UPLOAD_FAILED",
+            message="上传预检失败，请重试",
+        )
     return build_inspection_payload(pending_id, pending)
 
 
@@ -603,9 +749,10 @@ def confirm_upload_dataset(payload: ConfirmUploadRequest) -> dict:
 
     pending = pending_cache.get(payload.pending_id)
     if pending is None:
-        raise HTTPException(
+        raise ApiError(
             status_code=404,
-            detail="上传会话不存在或已过期（30 分钟），请重新选择文件",
+            code="UPLOAD_SESSION_NOT_FOUND",
+            message="上传会话不存在或已过期（30 分钟），请重新选择文件",
         )
 
     started = time.perf_counter()
@@ -614,10 +761,18 @@ def confirm_upload_dataset(payload: ConfirmUploadRequest) -> dict:
             pending["dataframe"], payload.mapping
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise ApiError(
+            status_code=400,
+            code=_mapping_error_code(str(exc)),
+            message=str(exc),
+        ) from exc
 
     if dataframe.empty:
-        raise HTTPException(status_code=400, detail="映射后的数据为空，请重新选择文件")
+        raise ApiError(
+            status_code=400,
+            code="EMPTY_MAPPING_RESULT",
+            message="映射后的数据为空，请重新选择文件",
+        )
 
     elapsed = round((time.perf_counter() - started) * 1000, 1)
     source_count = len(pending["dataframe"].columns)
@@ -666,7 +821,11 @@ def confirm_upload_dataset(payload: ConfirmUploadRequest) -> dict:
     pending_cache.pop(payload.pending_id)
     dataset = cache.get(dataset_id)
     if dataset is None:  # pragma: no cover
-        raise HTTPException(status_code=500, detail="文件数据创建失败，请重试")
+        raise ApiError(
+            status_code=500,
+            code="DATASET_CREATE_FAILED",
+            message="文件数据创建失败，请重试",
+        )
 
     preview = build_preview(dataset_id, dataset)
     preview["mapping_summary"] = {
@@ -680,21 +839,67 @@ def confirm_upload_dataset(payload: ConfirmUploadRequest) -> dict:
 def clean_data(payload: CleanRequest) -> dict:
     dataset = cache.get(payload.dataset_id)
     if dataset is None:
-        raise HTTPException(status_code=404, detail="数据集不存在或已过期，请重新加载数据")
+        raise ApiError(
+            status_code=404,
+            code="DATASET_NOT_FOUND",
+            message="数据集不存在或已过期，请重新加载数据",
+        )
     if dataset["dataframe"].empty:
-        raise HTTPException(status_code=400, detail="当前数据集为空，无法清洗")
+        raise ApiError(
+            status_code=400,
+            code="EMPTY_DATASET",
+            message="当前数据集为空，无法清洗",
+        )
 
     started = time.perf_counter()
-    cleaned_dataframe, result = clean_dataframe(dataset["dataframe"])
-    insights = build_insights(cleaned_dataframe, result["metrics"])
+    try:
+        cleaned_dataframe, result = clean_dataframe(dataset["dataframe"])
+        insight_bundle = generate_insights(
+            cleaned_dataframe,
+            result["metrics"],
+            warnings=result.get("summary", {}).get("warnings"),
+        )
+    except ValueError as exc:
+        logger.warning("Clean data rejected: %s", exc)
+        raise ApiError(
+            status_code=422,
+            code="CLEAN_FAILED",
+            message="数据清洗失败，请检查字段内容",
+            hint=str(exc),
+        ) from exc
+    except Exception as exc:  # pragma: no cover - 防御性兜底
+        logger.exception("Unexpected clean failure for dataset %s", payload.dataset_id)
+        raise ApiError(
+            status_code=500,
+            code="CLEAN_FAILED",
+            message="数据清洗失败，请稍后重试",
+        ) from exc
     elapsed = round((time.perf_counter() - started) * 1000, 1)
+    insight_meta = insight_bundle.meta()
 
+    if insight_bundle.source == "llm":
+        logger.info(
+            "Insight generated by LLM dataset=%s model=%s latency_ms=%s prompt_chars=%s",
+            payload.dataset_id,
+            insight_meta["model"],
+            insight_meta["latency_ms"],
+            insight_meta["prompt_chars"],
+        )
+    else:
+        logger.info(
+            "Insight generated by rule engine dataset=%s reason=%s",
+            payload.dataset_id,
+            insight_meta["reason"],
+        )
+
+    result["logs"] = [*result.get("logs", []), insight_bundle.log_entry()]
     result.update(
         {
             "dataset_id": payload.dataset_id,
             "source": dataset["source"],
             "filename": dataset["filename"],
-            "insights": insights,
+            "insights": insight_bundle.insights,
+            "insight_meta": insight_meta,
             "total_duration_ms": elapsed,
         }
     )
@@ -706,12 +911,28 @@ def clean_data(payload: CleanRequest) -> dict:
 def export_cleaned_csv(dataset_id: str) -> StreamingResponse:
     dataset = cache.get(dataset_id)
     if dataset is None:
-        raise HTTPException(status_code=404, detail="数据集不存在或已过期，请重新加载数据")
+        raise ApiError(
+            status_code=404,
+            code="DATASET_NOT_FOUND",
+            message="数据集不存在或已过期，请重新加载数据",
+        )
     cleaned = dataset.get("cleaned_dataframe")
     if cleaned is None:
-        raise HTTPException(status_code=400, detail="请先执行 AI 清洗，再导出干净 CSV")
+        raise ApiError(
+            status_code=400,
+            code="EXPORT_NOT_READY",
+            message="请先执行 AI 清洗，再导出干净 CSV",
+        )
 
-    csv_text = cleaned.to_csv(index=False, lineterminator="\n")
+    try:
+        csv_text = cleaned.to_csv(index=False, lineterminator="\n")
+    except Exception as exc:  # pragma: no cover - 防御性兜底
+        logger.exception("CSV export failed for dataset %s", dataset_id)
+        raise ApiError(
+            status_code=500,
+            code="EXPORT_FAILED",
+            message="导出文件生成失败，请稍后重试",
+        ) from exc
     content = ("\ufeff" + csv_text).encode("utf-8")  # BOM 兼容 Excel 中文
     filename = f"smartclean_cleaned_{datetime.now():%Y%m%d_%H%M%S}.csv"
     return StreamingResponse(
